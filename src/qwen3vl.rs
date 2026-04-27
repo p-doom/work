@@ -7,8 +7,8 @@
 //! (Claude computer-use, Kimi, your eventual fine-tune), add a sibling module
 //! rather than branching inside this one.
 
+use crate::action::{Action, Step};
 use crate::error::{Error, Result};
-use crate::input::Env;
 use serde_json::{json, Value};
 
 pub const FACTOR: u32 = 32;
@@ -160,9 +160,10 @@ pub struct ToolCall {
     pub arguments: Value,
 }
 
-/// Extract one `<tool_call>{...}</tool_call>` from raw model text. Returns
-/// `None` if no tag is found; returns `Err` if the tag is present but malformed.
-pub fn parse_tool_call(text: &str) -> Result<Option<ToolCall>> {
+/// Helper: extract one `<tool_call>...</tool_call>` block. Returns the inner
+/// text (trimmed). `None` if no `<tool_call>` is found; `Err` if the open tag
+/// has no matching close.
+fn extract_tool_call_inner(text: &str) -> Result<Option<&str>> {
     const OPEN: &str = "<tool_call>";
     const CLOSE: &str = "</tool_call>";
     let Some(open_at) = text.find(OPEN) else {
@@ -173,82 +174,239 @@ pub fn parse_tool_call(text: &str) -> Result<Option<ToolCall>> {
         .find(CLOSE)
         .ok_or_else(|| Error::Other("tool_call: opening tag without closing".into()))?
         + after_open;
-    let inner = text[after_open..close_at].trim();
-    let parsed: Value = serde_json::from_str(inner)
-        .map_err(|e| Error::Other(format!("tool_call: invalid JSON ({e})")))?;
+    Ok(Some(text[after_open..close_at].trim()))
+}
+
+/// Parse the **JSON** `<tool_call>{...}</tool_call>` format used by Qwen3-VL
+/// (and matched verbatim against the Qwen3-VL `computer_use` cookbook).
+///
+/// Errors loudly if the inner content isn't valid JSON. Does NOT fall back to
+/// the XML format — that's a different family (`Qwen3.5`) with its own
+/// codepath.
+pub fn parse_tool_call(text: &str) -> Result<Option<ToolCall>> {
+    let Some(inner) = extract_tool_call_inner(text)? else {
+        return Ok(None);
+    };
+    let parsed: Value = serde_json::from_str(inner).map_err(|e| {
+        Error::Other(format!(
+            "tool_call (json): invalid JSON inner ({e}). \
+             If this run is against Qwen3.5 / Qwen3-Coder, set MODEL_FAMILY=qwen3.5"
+        ))
+    })?;
     let name = parsed
         .get("name")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| Error::Other("tool_call: missing 'name'".into()))?
+        .ok_or_else(|| Error::Other("tool_call (json): missing 'name'".into()))?
         .to_string();
     let arguments = parsed
         .get("arguments")
         .cloned()
-        .ok_or_else(|| Error::Other("tool_call: missing 'arguments'".into()))?;
+        .ok_or_else(|| Error::Other("tool_call (json): missing 'arguments'".into()))?;
     Ok(Some(ToolCall { name, arguments }))
 }
 
-// ---- execution ---------------------------------------------------------------
+/// Parse the **XML-functional** `<tool_call><function=NAME><parameter=KEY>VALUE</parameter>...</function></tool_call>`
+/// format used by Qwen3.5 / Qwen3-Coder. Matches the canonical parser shipped at
+/// `Qwen/Qwen3-Coder-480B-A35B-Instruct/qwen3coder_tool_parser.py`.
+///
+/// Parameter values are decoded based on the type declared in [`tool_spec`]:
+/// `array` → `serde_json::from_str`; `number` → numeric parse; everything else
+/// → string as-is. Whitespace-only lines around the value are stripped.
+///
+/// Errors loudly if a parameter key isn't in the tool spec, if an `array` value
+/// fails JSON decode, or if the inner content has no `<function=...>` block.
+pub fn parse_tool_call_xml(text: &str) -> Result<Option<ToolCall>> {
+    let Some(inner) = extract_tool_call_inner(text)? else {
+        return Ok(None);
+    };
 
-#[derive(Debug, Clone)]
-pub enum Outcome {
-    Continue,
-    Terminated { success: bool },
-    Answered(String),
+    const FN_OPEN: &str = "<function=";
+    const FN_CLOSE: &str = "</function>";
+    let Some(fn_start) = inner.find(FN_OPEN) else {
+        return Err(Error::Other(format!(
+            "tool_call (xml): no '<function=...>' in inner content. \
+             If this run is against Qwen3-VL, set MODEL_FAMILY=qwen3vl. Inner:\n{inner}"
+        )));
+    };
+    let after_fn_open = fn_start + FN_OPEN.len();
+    // Function name terminates at the first '>' after '<function='.
+    let name_end = inner[after_fn_open..]
+        .find('>')
+        .ok_or_else(|| Error::Other("tool_call (xml): unterminated <function=...>".into()))?
+        + after_fn_open;
+    let function_name = inner[after_fn_open..name_end].trim().to_string();
+    let body_start = name_end + 1;
+    let body_end = inner[body_start..]
+        .find(FN_CLOSE)
+        .ok_or_else(|| Error::Other("tool_call (xml): missing </function>".into()))?
+        + body_start;
+    let body = &inner[body_start..body_end];
+
+    let spec = tool_spec();
+    let param_types = spec
+        .get("function")
+        .and_then(|f| f.get("parameters"))
+        .and_then(|p| p.get("properties"))
+        .ok_or_else(|| Error::Other("tool_call (xml): tool_spec missing properties".into()))?;
+
+    let mut args = serde_json::Map::new();
+    let mut cursor = body;
+    const PARAM_OPEN: &str = "<parameter=";
+    const PARAM_CLOSE: &str = "</parameter>";
+    while let Some(pos) = cursor.find(PARAM_OPEN) {
+        let after_open = &cursor[pos + PARAM_OPEN.len()..];
+        let key_end = after_open.find('>').ok_or_else(|| {
+            Error::Other("tool_call (xml): unterminated <parameter=...>".into())
+        })?;
+        let key = after_open[..key_end].trim().to_string();
+        let value_start = &after_open[key_end + 1..];
+        let value_end = value_start
+            .find(PARAM_CLOSE)
+            .ok_or_else(|| Error::Other(format!("tool_call (xml): missing </parameter> for '{key}'")))?;
+        let raw_value = &value_start[..value_end];
+        // Strip a single leading and trailing newline (per Qwen3-Coder parser).
+        let trimmed = raw_value
+            .strip_prefix('\n')
+            .unwrap_or(raw_value)
+            .strip_suffix('\n')
+            .unwrap_or_else(|| raw_value.strip_prefix('\n').unwrap_or(raw_value));
+        let typed = decode_xml_param_value(&key, trimmed, param_types)?;
+        args.insert(key, typed);
+        cursor = &value_start[value_end + PARAM_CLOSE.len()..];
+    }
+
+    Ok(Some(ToolCall {
+        name: function_name,
+        arguments: Value::Object(args),
+    }))
 }
 
-/// Dispatch a parsed tool call. Coordinates arrive in 0..1000 model space and
-/// are remapped to `(screen_width, screen_height)` before calling `env`.
-pub fn execute<E: Env>(
-    call: &ToolCall,
+/// Decode a single XML-functional parameter value based on its declared type
+/// in `param_types` (the `properties` object of the tool spec).
+fn decode_xml_param_value(
+    key: &str,
+    raw: &str,
+    param_types: &Value,
+) -> Result<Value> {
+    let ty = param_types
+        .get(key)
+        .and_then(|p| p.get("type"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            Error::Other(format!(
+                "tool_call (xml): unknown parameter '{key}' (not in tool_spec)"
+            ))
+        })?;
+    match ty {
+        "string" => Ok(Value::String(raw.to_string())),
+        "array" | "object" => serde_json::from_str(raw).map_err(|e| {
+            Error::Other(format!(
+                "tool_call (xml): parameter '{key}' (type={ty}) failed JSON decode: {e}; raw={raw:?}"
+            ))
+        }),
+        "number" | "integer" => {
+            if let Ok(i) = raw.parse::<i64>() {
+                Ok(Value::Number(i.into()))
+            } else {
+                let f: f64 = raw.parse().map_err(|e| {
+                    Error::Other(format!(
+                        "tool_call (xml): parameter '{key}' (type={ty}) not a number: {e}; raw={raw:?}"
+                    ))
+                })?;
+                serde_json::Number::from_f64(f)
+                    .map(Value::Number)
+                    .ok_or_else(|| {
+                        Error::Other(format!(
+                            "tool_call (xml): parameter '{key}' produced non-finite number"
+                        ))
+                    })
+            }
+        }
+        "boolean" => match raw.trim().to_ascii_lowercase().as_str() {
+            "true" => Ok(Value::Bool(true)),
+            "false" => Ok(Value::Bool(false)),
+            other => Err(Error::Other(format!(
+                "tool_call (xml): parameter '{key}' (boolean) value not true/false: {other:?}"
+            ))),
+        },
+        other => Err(Error::Other(format!(
+            "tool_call (xml): unsupported schema type {other:?} for parameter '{key}'"
+        ))),
+    }
+}
+
+// ---- response → Action -------------------------------------------------------
+
+/// Parse a Qwen3-VL response (JSON wire format inside `<tool_call>`) into a
+/// unified [`Action`]. Coordinates are remapped from 0..1000 to screen pixels.
+/// Returns `Ok(None)` if no `<tool_call>` block is present.
+pub fn parse_response(
+    text: &str,
     screen_width: u32,
     screen_height: u32,
-    env: &mut E,
-) -> Result<Outcome> {
+) -> Result<Option<Action>> {
+    parse_response_with(parse_tool_call, text, screen_width, screen_height)
+}
+
+/// Parse a Qwen3.5 / Qwen3-Coder response (XML-functional wire format inside
+/// `<tool_call>`) into a unified [`Action`]. Coordinates are remapped from
+/// 0..1000 to screen pixels. Returns `Ok(None)` if no `<tool_call>` block is
+/// present. Errors loudly if the inner content isn't XML-functional — does not
+/// fall back to JSON parsing.
+pub fn parse_response_xml(
+    text: &str,
+    screen_width: u32,
+    screen_height: u32,
+) -> Result<Option<Action>> {
+    parse_response_with(parse_tool_call_xml, text, screen_width, screen_height)
+}
+
+fn parse_response_with(
+    tool_call_parser: fn(&str) -> Result<Option<ToolCall>>,
+    text: &str,
+    screen_width: u32,
+    screen_height: u32,
+) -> Result<Option<Action>> {
+    let Some(call) = tool_call_parser(text)? else {
+        return Ok(None);
+    };
     if call.name != "computer_use" {
         return Err(Error::Other(format!("unexpected tool: {}", call.name)));
     }
     let args = &call.arguments;
-    let action = args
+    let verb = args
         .get("action")
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::Other("execute: missing 'action'".into()))?;
 
-    match action {
+    let act = match verb {
         "left_click" => {
             let (x, y) = require_coord(args, screen_width, screen_height)?;
-            env.left_click(x, y)?;
-            Ok(Outcome::Continue)
+            Action::LeftClick { x, y }
         }
         "right_click" => {
             let (x, y) = require_coord(args, screen_width, screen_height)?;
-            env.right_click(x, y)?;
-            Ok(Outcome::Continue)
+            Action::RightClick { x, y }
         }
         "middle_click" => {
             let (x, y) = require_coord(args, screen_width, screen_height)?;
-            env.middle_click(x, y)?;
-            Ok(Outcome::Continue)
+            Action::MiddleClick { x, y }
         }
         "double_click" => {
             let (x, y) = require_coord(args, screen_width, screen_height)?;
-            env.double_click(x, y)?;
-            Ok(Outcome::Continue)
+            Action::DoubleClick { x, y }
         }
         "triple_click" => {
             let (x, y) = require_coord(args, screen_width, screen_height)?;
-            env.triple_click(x, y)?;
-            Ok(Outcome::Continue)
+            Action::TripleClick { x, y }
         }
         "left_click_drag" => {
             let (x, y) = require_coord(args, screen_width, screen_height)?;
-            env.left_click_drag(x, y)?;
-            Ok(Outcome::Continue)
+            Action::LeftClickDrag { x, y }
         }
         "mouse_move" => {
             let (x, y) = require_coord(args, screen_width, screen_height)?;
-            env.mouse_move(x, y)?;
-            Ok(Outcome::Continue)
+            Action::MouseMove { x, y }
         }
         "key" => {
             let keys = args
@@ -263,40 +421,38 @@ pub fn execute<E: Env>(
                         .ok_or_else(|| Error::Other("key: non-string in 'keys'".into()))
                 })
                 .collect::<Result<_>>()?;
-            env.key(&collected)?;
-            Ok(Outcome::Continue)
+            Action::Key { keys: collected }
         }
         "type" => {
             let text = args
                 .get("text")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| Error::Other("type: missing 'text'".into()))?;
-            env.type_text(text)?;
-            Ok(Outcome::Continue)
+                .ok_or_else(|| Error::Other("type: missing 'text'".into()))?
+                .to_string();
+            Action::Type { text }
         }
         "scroll" => {
-            let px = args
+            let pixels = args
                 .get("pixels")
                 .and_then(|v| v.as_i64())
-                .ok_or_else(|| Error::Other("scroll: missing 'pixels'".into()))?;
-            env.scroll(px as i32)?;
-            Ok(Outcome::Continue)
+                .ok_or_else(|| Error::Other("scroll: missing 'pixels'".into()))?
+                as i32;
+            Action::Scroll { pixels }
         }
         "hscroll" => {
-            let px = args
+            let pixels = args
                 .get("pixels")
                 .and_then(|v| v.as_i64())
-                .ok_or_else(|| Error::Other("hscroll: missing 'pixels'".into()))?;
-            env.hscroll(px as i32)?;
-            Ok(Outcome::Continue)
+                .ok_or_else(|| Error::Other("hscroll: missing 'pixels'".into()))?
+                as i32;
+            Action::HScroll { pixels }
         }
         "wait" => {
-            let t = args
+            let seconds = args
                 .get("time")
                 .and_then(|v| v.as_f64())
                 .ok_or_else(|| Error::Other("wait: missing 'time'".into()))?;
-            env.wait(t)?;
-            Ok(Outcome::Continue)
+            Action::Wait { seconds }
         }
         "terminate" => {
             let status = args
@@ -312,7 +468,10 @@ pub fn execute<E: Env>(
                     )))
                 }
             };
-            Ok(Outcome::Terminated { success })
+            Action::Terminate {
+                success,
+                answer: None,
+            }
         }
         "answer" => {
             let text = args
@@ -320,10 +479,11 @@ pub fn execute<E: Env>(
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| Error::Other("answer: missing 'text'".into()))?
                 .to_string();
-            Ok(Outcome::Answered(text))
+            Action::Answer { text }
         }
-        other => Err(Error::Other(format!("unknown action: {other:?}"))),
-    }
+        other => return Err(Error::Other(format!("unknown action: {other:?}"))),
+    };
+    Ok(Some(act))
 }
 
 fn require_coord(args: &Value, screen_w: u32, screen_h: u32) -> Result<(i32, i32)> {
@@ -346,11 +506,57 @@ fn require_coord(args: &Value, screen_w: u32, screen_h: u32) -> Result<(i32, i32
     Ok(remap(mx, my, screen_w, screen_h))
 }
 
+// ---- conversation construction ----------------------------------------------
+
+pub const SYSTEM_PROMPT: &str = "You are a helpful assistant.";
+
+/// Build the `messages` array for a Qwen3-VL chat completion request given
+/// the prior step record and the current preprocessed screenshot. The task
+/// instruction is attached to the FIRST user turn only (cookbook convention).
+pub fn build_messages(task: &str, steps: &[Step], current_image: &[u8]) -> Vec<serde_json::Value> {
+    let mut messages: Vec<serde_json::Value> = vec![crate::model::system(SYSTEM_PROMPT)];
+    if let Some(first) = steps.first() {
+        messages.push(crate::model::user_image_and_text(&first.image, task));
+        messages.push(serde_json::json!({"role": "assistant", "content": first.response_text}));
+        for step in &steps[1..] {
+            messages.push(crate::model::user_image_and_text(&step.image, ""));
+            messages.push(serde_json::json!({"role": "assistant", "content": step.response_text}));
+        }
+        messages.push(crate::model::user_image_and_text(current_image, ""));
+    } else {
+        messages.push(crate::model::user_image_and_text(current_image, task));
+    }
+    messages
+}
+
+/// Build the full chat-completion request body for Qwen3-VL. `temperature`
+/// and `top_p` are passed through only when set; matches the cookbook's
+/// "no sampling params" pattern when they're `None`.
+pub fn build_request(
+    model_name: &str,
+    messages: &[serde_json::Value],
+    temperature: Option<f64>,
+    top_p: Option<f64>,
+    max_tokens: u32,
+) -> serde_json::Value {
+    let mut req = serde_json::json!({
+        "model": model_name,
+        "messages": messages,
+        "tools": [tool_spec()],
+        "max_tokens": max_tokens,
+    });
+    if let Some(t) = temperature {
+        req["temperature"] = serde_json::json!(t);
+    }
+    if let Some(p) = top_p {
+        req["top_p"] = serde_json::json!(p);
+    }
+    req
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::input::LogOnly;
-    use serial_test::serial;
 
     #[test]
     fn smart_resize_no_op_when_in_range() {
@@ -442,97 +648,218 @@ trailing"#;
         assert!(r.is_err());
     }
 
-    fn fresh_session() -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "work-test-qwen3vl-{}-{}",
-            std::process::id(),
-            chrono::Local::now().format("%Y%m%d%H%M%S%9f")
-        ));
-        crate::log::_reset();
-        crate::log::start(&root).unwrap()
-    }
-
     #[test]
-    #[serial]
-    fn execute_left_click_maps_coords() {
-        let dir = fresh_session();
-        let call = ToolCall {
-            name: "computer_use".into(),
-            arguments: json!({"action": "left_click", "coordinate": [500, 500]}),
-        };
-        let mut env = LogOnly;
-        let out = execute(&call, 1920, 1080, &mut env).unwrap();
-        assert!(matches!(out, Outcome::Continue));
-        let events = std::fs::read_to_string(dir.join("events.jsonl")).unwrap();
-        let ev: serde_json::Value = serde_json::from_str(events.trim()).unwrap();
-        assert_eq!(ev["op"], "left_click");
-        assert_eq!(ev["x"], 960);
-        assert_eq!(ev["y"], 540);
-    }
-
-    #[test]
-    #[serial]
-    fn execute_terminate_returns_outcome() {
-        let _dir = fresh_session();
-        let call = ToolCall {
-            name: "computer_use".into(),
-            arguments: json!({"action": "terminate", "status": "success"}),
-        };
-        let mut env = LogOnly;
-        let out = execute(&call, 1000, 1000, &mut env).unwrap();
-        assert!(matches!(out, Outcome::Terminated { success: true }));
-    }
-
-    #[test]
-    #[serial]
-    fn execute_answer_returns_outcome() {
-        let _dir = fresh_session();
-        let call = ToolCall {
-            name: "computer_use".into(),
-            arguments: json!({"action": "answer", "text": "Paris"}),
-        };
-        let mut env = LogOnly;
-        let out = execute(&call, 1000, 1000, &mut env).unwrap();
-        match out {
-            Outcome::Answered(s) => assert_eq!(s, "Paris"),
-            _ => panic!("wrong outcome"),
+    fn parse_response_left_click_maps_coords() {
+        let text = r#"<tool_call>
+{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 500]}}
+</tool_call>"#;
+        let act = parse_response(text, 1920, 1080).unwrap().unwrap();
+        match act {
+            Action::LeftClick { x, y } => {
+                assert_eq!(x, 960);
+                assert_eq!(y, 540);
+            }
+            other => panic!("wrong action: {other:?}"),
         }
     }
 
     #[test]
-    #[serial]
-    fn execute_unknown_action_errors() {
-        let _dir = fresh_session();
-        let call = ToolCall {
-            name: "computer_use".into(),
-            arguments: json!({"action": "teleport"}),
-        };
-        let mut env = LogOnly;
-        assert!(execute(&call, 1000, 1000, &mut env).is_err());
+    fn parse_response_terminate() {
+        let text = r#"<tool_call>{"name": "computer_use", "arguments": {"action": "terminate", "status": "success"}}</tool_call>"#;
+        let act = parse_response(text, 1000, 1000).unwrap().unwrap();
+        assert!(matches!(
+            act,
+            Action::Terminate {
+                success: true,
+                answer: None
+            }
+        ));
     }
 
     #[test]
-    #[serial]
-    fn execute_wrong_tool_errors() {
-        let _dir = fresh_session();
-        let call = ToolCall {
-            name: "shell".into(),
-            arguments: json!({}),
-        };
-        let mut env = LogOnly;
-        assert!(execute(&call, 1000, 1000, &mut env).is_err());
+    fn parse_response_answer() {
+        let text = r#"<tool_call>{"name": "computer_use", "arguments": {"action": "answer", "text": "Paris"}}</tool_call>"#;
+        let act = parse_response(text, 1000, 1000).unwrap().unwrap();
+        match act {
+            Action::Answer { text } => assert_eq!(text, "Paris"),
+            other => panic!("wrong action: {other:?}"),
+        }
     }
 
     #[test]
-    #[serial]
-    fn execute_missing_coord_errors() {
-        let _dir = fresh_session();
-        let call = ToolCall {
-            name: "computer_use".into(),
-            arguments: json!({"action": "left_click"}),
-        };
-        let mut env = LogOnly;
-        assert!(execute(&call, 1000, 1000, &mut env).is_err());
+    fn parse_response_unknown_action_errors() {
+        let text = r#"<tool_call>{"name": "computer_use", "arguments": {"action": "teleport"}}</tool_call>"#;
+        assert!(parse_response(text, 1000, 1000).is_err());
+    }
+
+    #[test]
+    fn parse_response_wrong_tool_errors() {
+        let text = r#"<tool_call>{"name": "shell", "arguments": {}}</tool_call>"#;
+        assert!(parse_response(text, 1000, 1000).is_err());
+    }
+
+    #[test]
+    fn parse_response_missing_coord_errors() {
+        let text = r#"<tool_call>{"name": "computer_use", "arguments": {"action": "left_click"}}</tool_call>"#;
+        assert!(parse_response(text, 1000, 1000).is_err());
+    }
+
+    #[test]
+    fn parse_response_no_tool_call_returns_none() {
+        let text = "Just text, no tool call.";
+        let act = parse_response(text, 1000, 1000).unwrap();
+        assert!(act.is_none());
+    }
+
+    // ---- XML-functional path (Qwen3.5 / Qwen3-Coder) ------------------------
+
+    #[test]
+    fn parse_response_xml_left_click() {
+        let text = r#"<tool_call>
+<function=computer_use>
+<parameter=action>
+left_click
+</parameter>
+<parameter=coordinate>
+[500, 500]
+</parameter>
+</function>
+</tool_call>"#;
+        let act = parse_response_xml(text, 1920, 1080).unwrap().unwrap();
+        match act {
+            Action::LeftClick { x, y } => {
+                assert_eq!(x, 960);
+                assert_eq!(y, 540);
+            }
+            other => panic!("wrong action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_response_xml_key_combo() {
+        let text = r#"<tool_call>
+<function=computer_use>
+<parameter=action>
+key
+</parameter>
+<parameter=keys>
+["alt", "tab"]
+</parameter>
+</function>
+</tool_call>"#;
+        let act = parse_response_xml(text, 1920, 1080).unwrap().unwrap();
+        match act {
+            Action::Key { keys } => assert_eq!(keys, vec!["alt".to_string(), "tab".to_string()]),
+            other => panic!("wrong action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_response_xml_type_text() {
+        let text = r#"<tool_call>
+<function=computer_use>
+<parameter=action>
+type
+</parameter>
+<parameter=text>
+hello world
+</parameter>
+</function>
+</tool_call>"#;
+        let act = parse_response_xml(text, 1920, 1080).unwrap().unwrap();
+        match act {
+            Action::Type { text } => assert_eq!(text, "hello world"),
+            other => panic!("wrong action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_response_xml_terminate() {
+        let text = r#"<tool_call>
+<function=computer_use>
+<parameter=action>
+terminate
+</parameter>
+<parameter=status>
+success
+</parameter>
+</function>
+</tool_call>"#;
+        let act = parse_response_xml(text, 1920, 1080).unwrap().unwrap();
+        assert!(matches!(
+            act,
+            Action::Terminate {
+                success: true,
+                answer: None
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_response_xml_with_thinking_prefix_works() {
+        // Qwen3.5 emits a `</think>` block before the tool_call. The parser
+        // looks for `<tool_call>` so the prefix is harmlessly skipped.
+        let text = r#"some thinking…
+</think>
+
+<tool_call>
+<function=computer_use>
+<parameter=action>
+left_click
+</parameter>
+<parameter=coordinate>
+[100, 200]
+</parameter>
+</function>
+</tool_call>"#;
+        let act = parse_response_xml(text, 1000, 1000).unwrap().unwrap();
+        assert!(matches!(act, Action::LeftClick { x: 100, y: 200 }));
+    }
+
+    #[test]
+    fn parse_response_xml_no_tool_call_returns_none() {
+        let act = parse_response_xml("plain text", 1920, 1080).unwrap();
+        assert!(act.is_none());
+    }
+
+    #[test]
+    fn parse_response_xml_rejects_json_inner() {
+        // Qwen3-VL JSON inner sent to XML parser → loud error, no fallback.
+        let text = r#"<tool_call>
+{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [10, 10]}}
+</tool_call>"#;
+        let r = parse_response_xml(text, 1000, 1000);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn parse_response_rejects_xml_inner() {
+        // Qwen3.5 XML inner sent to JSON parser → loud error, no fallback.
+        let text = r#"<tool_call>
+<function=computer_use>
+<parameter=action>
+left_click
+</parameter>
+</function>
+</tool_call>"#;
+        let r = parse_response(text, 1000, 1000);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn parse_xml_unknown_param_errors() {
+        // Parameter not in tool_spec → loud error.
+        let text = r#"<tool_call>
+<function=computer_use>
+<parameter=action>
+left_click
+</parameter>
+<parameter=invented_field>
+42
+</parameter>
+</function>
+</tool_call>"#;
+        assert!(parse_response_xml(text, 1000, 1000).is_err());
     }
 
     fn build_test_jpeg(width: u32, height: u32) -> Vec<u8> {
